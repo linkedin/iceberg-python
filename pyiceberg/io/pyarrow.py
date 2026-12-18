@@ -123,6 +123,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
 )
+from pyiceberg.io.read_ahead import ReadAheadFile
 from pyiceberg.manifest import (
     DataFile,
     DataFileContent,
@@ -192,6 +193,9 @@ logger = logging.getLogger(__name__)
 
 ONE_MEGABYTE = 1024 * 1024
 BUFFER_SIZE = "buffer-size"
+# Largest single fetch for reads of formats that Arrow does not batch itself (ORC); 0 disables it.
+READ_AHEAD_BYTES = "read-ahead-bytes"
+READ_AHEAD_BYTES_DEFAULT = 8 * ONE_MEGABYTE
 ICEBERG_SCHEMA = b"iceberg.schema"
 # The PARQUET: in front means that it is Parquet specific, in this case the field_id
 PYARROW_PARQUET_FIELD_ID_KEY = b"PARQUET:field_id"
@@ -1076,6 +1080,35 @@ def _get_file_format(file_format: FileFormat, **kwargs: dict[str, Any]) -> ds.Fi
         raise ValueError(f"Unsupported file format: {file_format}")
 
 
+def _open_data_file(io: FileIO, data_file: DataFile) -> InputStream:
+    """Open a data or delete file for reading.
+
+    Arrow merges the small reads of a Parquet row group itself (``pre_buffer``) but has no such option
+    for ORC, which reads each column stream about 128 KB at a time. On remote storage every read is a
+    separate request, so ORC files are read through a ``ReadAheadFile`` that turns small reads into
+    fetches of up to ``read-ahead-bytes``.
+    """
+    read_ahead_bytes = 0
+    if data_file.file_format == FileFormat.ORC:
+        read_ahead_bytes = property_as_int(io.properties, READ_AHEAD_BYTES, READ_AHEAD_BYTES_DEFAULT) or 0
+        if read_ahead_bytes < 0:
+            raise ValueError(f"{READ_AHEAD_BYTES} must be non-negative, got {read_ahead_bytes}")
+    input_file = io.new_input(data_file.file_path)
+    stream = input_file.open()
+    if read_ahead_bytes == 0:
+        return stream
+    try:
+        size = getattr(stream, "size", None)
+        if callable(size):
+            size = size()
+        if not isinstance(size, int):
+            size = len(input_file)
+        return pa.PythonFile(ReadAheadFile(stream, size, read_ahead_bytes), mode="r")
+    except BaseException:
+        stream.close()
+        raise
+
+
 def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]:
     if data_file.file_format == FileFormat.PARQUET:
         with io.new_input(data_file.file_path).open() as fi:
@@ -1089,7 +1122,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
             for file in table.column("file_path").chunks[0].dictionary
         }
     elif data_file.file_format == FileFormat.ORC:
-        with io.new_input(data_file.file_path).open() as fi:
+        with _open_data_file(io, data_file) as fi:
             delete_fragment = _get_file_format(data_file.file_format).make_fragment(fi)
             table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
             # For ORC, file_path columns are not dictionary-encoded, so we use unique() directly
@@ -1587,7 +1620,7 @@ def _task_to_record_batches(
     batch_size: int | None = None,
 ) -> Iterator[pa.RecordBatch]:
     arrow_format = _get_file_format(task.file.file_format, pre_buffer=True, buffer_size=(ONE_MEGABYTE * 8))
-    with io.new_input(task.file.file_path).open() as fin:
+    with _open_data_file(io, task.file) as fin:
         fragment = arrow_format.make_fragment(fin)
         physical_schema = fragment.physical_schema
 

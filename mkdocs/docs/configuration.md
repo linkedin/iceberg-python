@@ -225,6 +225,12 @@ PyIceberg uses [S3FileSystem](https://arrow.apache.org/docs/python/generated/pya
 
 <!-- markdown-link-check-enable-->
 
+### Read-ahead
+
+| Key              | Example  | Description                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| read-ahead-bytes | 33554432 | Largest single read request when scanning files whose Arrow reader does not coalesce reads itself, currently ORC. Small reads are served from fetched windows, so a file is read with far fewer requests, which matters on high-latency storage. Each open file caches at most 32 times this many bytes. Default 8388608 (8 MiB); `0` disables read-ahead. Parquet scans already coalesce reads (`pre_buffer`) and are not affected. |
+
 ## Location Providers
 
 Apache Iceberg uses the concept of a `LocationProvider` to manage file paths for a table's data files. In PyIceberg, the
